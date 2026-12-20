@@ -1,0 +1,12 @@
+# Locally vendored libraries (optional, for fully offline use)
+pdf-lib.min.js
+jszip.min.js
+
+# Test / OS noise
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Never commit user documents
+*.pdf
+*.zip

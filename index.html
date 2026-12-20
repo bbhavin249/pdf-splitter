@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Splitter — private, offline, in your browser</title>
+<meta name="description" content="Split a PDF into smaller PDFs entirely in your browser. No uploads, no tracking, no account.">
+<!--
+  PDF Splitter (MIT License, Copyright (c) 2026 Bhavin Bhanushali)
+
+  Privacy design: your PDF never leaves your device. All splitting happens
+  locally in this page with pdf-lib. There is no server, no upload, no
+  analytics, and no tracking.
+
+  Note on libraries: pdf-lib and JSZip are loaded from a public CDN below,
+  so the first load needs an internet connection. To use this tool fully
+  offline, download pdf-lib.min.js and jszip.min.js next to this file and
+  change the two <script src> URLs to those local filenames.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         margin: 0; padding: 2rem 1rem; background: #f4f6f9; color: #1d2b3a; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #12181f; color: #e6edf3; }
+    section { background: #1b242f !important; }
+    #drop { border-color: #3d4c5e !important; }
+    input[type="text"], input[type="number"] { background: #12181f; color: inherit; }
+  }
+  main { max-width: 760px; margin: 0 auto; }
+  section { background: #fff; border-radius: 12px; padding: 1.25rem 1.5rem; margin: 1rem 0; }
+  h1 { margin-bottom: .25rem; }
+  .sub { margin-top: 0; opacity: .8; }
+  #drop { border: 2px dashed #9db2c7; border-radius: 12px; padding: 2rem 1rem;
+          text-align: center; cursor: pointer; }
+  #drop.dragover { border-color: #2563eb; background: rgba(37,99,235,.08); }
+  #drop:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
+  fieldset { border: 0; padding: 0; margin: 0 0 1rem; }
+  legend { font-weight: 600; margin-bottom: .5rem; }
+  label { display: block; margin: .4rem 0; }
+  input[type="text"], input[type="number"] { font: inherit; padding: .45rem .6rem;
+    border: 1px solid #9db2c7; border-radius: 6px; width: 100%; max-width: 340px; }
+  input[type="number"] { width: 6rem; }
+  button { font: inherit; background: #2563eb; color: #fff; border: 0;
+           padding: .7rem 1.3rem; border-radius: 8px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.secondary { background: transparent; color: #2563eb; border: 1px solid #2563eb; }
+  #status { min-height: 1.5em; }
+  #status.error { color: #b3261e; font-weight: 600; }
+  #results li { margin: .35rem 0; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PDF Splitter</h1>
+  <p class="sub">Split a PDF into smaller PDFs — entirely in your browser.
+     Your file is never uploaded. No account, no tracking.</p>
+
+  <section aria-labelledby="step1">
+    <h2 id="step1">1. Choose a PDF</h2>
+    <div id="drop" tabindex="0" role="button"
+         aria-label="Choose a PDF file, or drag and drop one here">
+      <p><strong>Drag &amp; drop a PDF here</strong><br>or click to browse</p>
+      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+    </div>
+    <p id="fileInfo" aria-live="polite"></p>
+  </section>
+
+  <section aria-labelledby="step2">
+    <h2 id="step2">2. How should it be split?</h2>
+    <fieldset>
+      <legend>Split mode</legend>
+      <label><input type="radio" name="mode" value="every" checked>
+        Every <input id="everyN" type="number" min="1" value="1" aria-label="Pages per file"> page(s)</label>
+      <label><input type="radio" name="mode" value="ranges">
+        Custom ranges, e.g. <code>1-3, 5, 8-10</code> (one output file per range)</label>
+      <input id="ranges" type="text" placeholder="1-3, 5, 8-10"
+             aria-label="Custom page ranges, for example 1-3, 5, 8-10" disabled>
+      <label><input type="radio" name="mode" value="extract">
+        Extract single pages, e.g. <code>2, 5, 9</code> (one output file per page)</label>
+      <input id="extract" type="text" placeholder="2, 5, 9"
+             aria-label="Pages to extract, for example 2, 5, 9" disabled>
+    </fieldset>
+    <button id="split" disabled>Split PDF</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </section>
+
+  <section aria-labelledby="step3" id="resultsSection" hidden>
+    <h2 id="step3">3. Download</h2>
+    <ul id="results"></ul>
+    <button id="zip" class="secondary">Download all as ZIP</button>
+    <p><small>Outputs are generated locally. Note: copying pages can invalidate
+       digital signatures in the original, and password-protected PDFs are not supported.</small></p>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let sourceBytes = null, sourceName = "document", pageCount = 0, outputs = [];
+
+/* === RANGE PARSING (pure logic; unit-tested in test/ranges.test.js) === */
+// Parse "1-3, 5, 8-10" into [[1,2,3],[5],[8,9,10]] using 1-based page
+// numbers. Throws a readable Error on bad input or out-of-bounds pages.
+function parseRanges(text, totalPages) {
+  if (!text || !text.trim()) throw new Error("Enter at least one page or range, e.g. 1-3, 5.");
+  const groups = [];
+  for (const part of text.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    const m = token.match(/^(\d+)\s*(?:-\s*(\d+))?$/);
+    if (!m) throw new Error(`"${token}" is not a page or range like 3 or 2-5.`);
+    const start = Number(m[1]), end = m[2] ? Number(m[2]) : start;
+    if (start < 1 || end < start) throw new Error(`Range "${token}" is invalid.`);
+    if (end > totalPages) throw new Error(`Page ${end} does not exist — this PDF has ${totalPages} page(s).`);
+    const pages = [];
+    for (let p = start; p <= end; p++) pages.push(p);
+    groups.push(pages);
+  }
+  if (!groups.length) throw new Error("Enter at least one page or range, e.g. 1-3, 5.");
+  return groups;
+}
+// Parse "2, 5, 9" into [[2],[5],[9]] — one output per page. Ranges allowed
+// too ("2-4" becomes three single-page outputs).
+function parseExtract(text, totalPages) {
+  return parseRanges(text, totalPages).flat().map((p) => [p]);
+}
+// Split 1..totalPages into chunks of n pages: [[1..n],[n+1..2n],...]
+function chunkPages(totalPages, n) {
+  if (!Number.isInteger(n) || n < 1) throw new Error("Pages per file must be a whole number of 1 or more.");
+  const groups = [];
+  for (let s = 1; s <= totalPages; s += n) {
+    const pages = [];
+    for (let p = s; p <= Math.min(s + n - 1, totalPages); p++) pages.push(p);
+    groups.push(pages);
+  }
+  return groups;
+}
+/* === END RANGE PARSING === */
+
+function setStatus(msg, isError) {
+  const el = $("status");
+  el.textContent = msg;
+  el.className = isError ? "error" : "";
+}
+
+async function loadFile(file) {
+  setStatus("");
+  outputs = [];
+  $("resultsSection").hidden = true;
+  if (!file) return;
+  if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
+    setStatus("That doesn't look like a PDF file. Please choose a .pdf.", true);
+    return;
+  }
+  try {
+    sourceBytes = new Uint8Array(await file.arrayBuffer());
+    sourceName = file.name.replace(/\.pdf$/i, "") || "document";
+    const doc = await PDFLib.PDFDocument.load(sourceBytes);
+    pageCount = doc.getPageCount();
+    $("fileInfo").textContent = `${file.name} — ${pageCount} page(s), ${(file.size / 1024).toFixed(0)} KB. Ready to split.`;
+    $("split").disabled = false;
+  } catch (err) {
+    sourceBytes = null; pageCount = 0;
+    $("split").disabled = true;
+    $("fileInfo").textContent = "";
+    setStatus("Could not read that PDF. It may be corrupted or password-protected (encrypted PDFs are not supported).", true);
+  }
+}
+
+function selectedMode() {
+  return document.querySelector('input[name="mode"]:checked').value;
+}
+function syncModeInputs() {
+  const mode = selectedMode();
+  $("everyN").disabled = mode !== "every";
+  $("ranges").disabled = mode !== "ranges";
+  $("extract").disabled = mode !== "extract";
+}
+
+async function split() {
+  if (!sourceBytes) return;
+  setStatus("Splitting…");
+  $("split").disabled = true;
+  try {
+    const mode = selectedMode();
+    const groups =
+      mode === "every"   ? chunkPages(pageCount, Number($("everyN").value)) :
+      mode === "ranges"  ? parseRanges($("ranges").value, pageCount) :
+                           parseExtract($("extract").value, pageCount);
+
+    const src = await PDFLib.PDFDocument.load(sourceBytes);
+    outputs = [];
+    for (const pages of groups) {
+      const out = await PDFLib.PDFDocument.create();
+      const copied = await out.copyPages(src, pages.map((p) => p - 1)); // to 0-based
+      copied.forEach((page) => out.addPage(page));
+      const label = pages.length === 1 ? `p${pages[0]}` : `p${pages[0]}-${pages[pages.length - 1]}`;
+      outputs.push({ name: `${sourceName}-${label}.pdf`, bytes: await out.save() });
+    }
+    renderResults();
+    setStatus(`Done — created ${outputs.length} file(s). Nothing was uploaded.`);
+  } catch (err) {
+    setStatus(err.message || "Something went wrong while splitting.", true);
+  } finally {
+    $("split").disabled = false;
+  }
+}
+
+function renderResults() {
+  const list = $("results");
+  list.innerHTML = "";
+  for (const out of outputs) {
+    const url = URL.createObjectURL(new Blob([out.bytes], { type: "application/pdf" }));
+    const li = document.createElement("li");
+    const a = document.createElement("a");
+    a.href = url; a.download = out.name; a.textContent = out.name;
+    li.append(a, document.createTextNode(` (${(out.bytes.length / 1024).toFixed(0)} KB)`));
+    list.append(li);
+  }
+  $("zip").disabled = typeof JSZip === "undefined";
+  $("resultsSection").hidden = false;
+}
+
+async function downloadZip() {
+  try {
+    const zip = new JSZip();
+    outputs.forEach((out) => zip.file(out.name, out.bytes));
+    const blob = await zip.generateAsync({ type: "blob" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${sourceName}-split.zip`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (err) {
+    setStatus("Could not create the ZIP — download the files individually instead.", true);
+  }
+}
+
+// Wire up events.
+const drop = $("drop"), fileInput = $("file");
+drop.addEventListener("click", () => fileInput.click());
+drop.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
+});
+["dragenter", "dragover"].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("dragover"); }));
+["dragleave", "drop"].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("dragover"); }));
+drop.addEventListener("drop", (e) => loadFile(e.dataTransfer.files[0]));
+fileInput.addEventListener("change", () => loadFile(fileInput.files[0]));
+document.querySelectorAll('input[name="mode"]').forEach((r) =>
+  r.addEventListener("change", syncModeInputs));
+$("split").addEventListener("click", split);
+$("zip").addEventListener("click", downloadZip);
+syncModeInputs();
+if (typeof PDFLib === "undefined") {
+  setStatus("The pdf-lib library failed to load (check your connection, or vendor it locally — see README).", true);
+}
+</script>
+</body>
+</html>
